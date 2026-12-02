@@ -9,6 +9,8 @@ license = "MIT"
 eframe = "=0.29.1"
 cpal = "=0.15.3"
 qrcode = { version = "=0.14.1", default-features = false }
+rfd = "0.15"                                                  # native "open file" dialog
+symphonia = { version = "0.5.4", features = ["mp3", "aac", "isomp4"] }  # audio file decoding
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.58.0", features = [

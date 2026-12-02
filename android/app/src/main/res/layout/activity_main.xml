@@ -74,6 +74,49 @@
             android:max="100"
             android:progress="0" />
 
+        <LinearLayout
+            android:id="@+id/soundSection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Soundboard"
+                    android:textColor="@color/dim"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/stopSoundsBtn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Stop" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/soundEmpty"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="No sounds yet. Add some with + in the PC app."
+                android:textColor="@color/dim" />
+
+            <GridLayout
+                android:id="@+id/soundGrid"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:columnCount="3" />
+        </LinearLayout>
+
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

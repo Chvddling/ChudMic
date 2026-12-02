@@ -28,6 +28,10 @@ pub struct AudioBuf {
     pub pitch: f32,
     /// Peak output level since the GUI last read it.
     pub level: f32,
+    /// Soundboard clip currently playing (48 kHz mono) and the read position.
+    sfx: Option<(Arc<Vec<f32>>, f64)>,
+    /// Soundboard volume, 1.0 = 100 %. Not affected by mute or pitch.
+    pub sfx_volume: f32,
 }
 
 pub struct AudioShared(Mutex<AudioBuf>);
@@ -43,6 +47,8 @@ impl AudioShared {
             muted: false,
             pitch: 0.0,
             level: 0.0,
+            sfx: None,
+            sfx_volume: 1.0,
         })))
     }
 
@@ -63,6 +69,19 @@ impl AudioShared {
         }
     }
 
+    /// Start a soundboard clip, replacing any clip that is already playing.
+    pub fn play_sfx(&self, clip: Arc<Vec<f32>>) {
+        self.lock().sfx = Some((clip, 0.0));
+    }
+
+    pub fn stop_sfx(&self) {
+        self.lock().sfx = None;
+    }
+
+    pub fn sfx_playing(&self) -> bool {
+        self.lock().sfx.is_some()
+    }
+
     pub fn clear(&self) {
         let mut b = self.lock();
         b.q.clear();
@@ -81,8 +100,31 @@ fn adapted_ratio(b: &AudioBuf, base: f64) -> f64 {
     base * (1.0 + err.clamp(-1.0, 1.0) * 0.004)
 }
 
-/// One output sample, resampled from 48 kHz with linear interpolation.
-fn next_sample(b: &mut AudioBuf, ratio: f64) -> f32 {
+/// One output sample: voice + soundboard clip, resampled from 48 kHz.
+fn next_sample(b: &mut AudioBuf, ratio: f64, sfx_ratio: f64) -> f32 {
+    let voice = next_voice(b, ratio) * if b.muted { 0.0 } else { b.volume };
+
+    let mut sfx = 0.0;
+    if let Some((clip, pos)) = &mut b.sfx {
+        let i = *pos as usize;
+        if i + 1 < clip.len() {
+            let t = (*pos - i as f64) as f32;
+            sfx = clip[i] + (clip[i + 1] - clip[i]) * t;
+            *pos += sfx_ratio;
+        } else {
+            b.sfx = None;
+        }
+    }
+
+    let out = (voice + sfx * b.sfx_volume).clamp(-1.0, 1.0);
+    if out.abs() > b.level {
+        b.level = out.abs();
+    }
+    out
+}
+
+/// One voice sample from the jitter buffer, linear interpolation.
+fn next_voice(b: &mut AudioBuf, ratio: f64) -> f32 {
     if !b.playing {
         if b.q.len() >= TARGET {
             b.playing = true;
@@ -104,12 +146,7 @@ fn next_sample(b: &mut AudioBuf, ratio: f64) -> f32 {
         b.q.pop_front();
         b.pos -= 1.0;
     }
-    let gain = if b.muted { 0.0 } else { b.volume };
-    let out = (v * gain).clamp(-1.0, 1.0);
-    if out.abs() > b.level {
-        b.level = out.abs();
-    }
-    out
+    v
 }
 
 /// ChudMic's playback side of the virtual cable ("ChudMic Feed", or
@@ -209,7 +246,7 @@ where
                 let mut b = shared.lock();
                 let ratio = adapted_ratio(&b, base_ratio);
                 for frame in data.chunks_mut(channels) {
-                    let s = T::from_sample(next_sample(&mut b, ratio));
+                    let s = T::from_sample(next_sample(&mut b, ratio, base_ratio));
                     for x in frame.iter_mut() {
                         *x = s;
                     }

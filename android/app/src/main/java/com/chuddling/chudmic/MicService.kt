@@ -98,6 +98,9 @@ class MicService : Service() {
                 acquireLocks()
                 MicState.pcName = name
                 MicState.pcMuted = false
+                MicState.sounds = emptyList()
+                MicState.soundsVersion = -1
+                MicState.soundRequests.clear()
                 MicState.lastError = null
                 MicState.conn = MicState.Conn.CONNECTING
                 MicState.changed()
@@ -196,6 +199,8 @@ class MicService : Service() {
         MicState.conn = MicState.Conn.IDLE
         MicState.level = 0f
         MicState.pcMuted = false
+        MicState.sounds = emptyList()
+        MicState.soundsVersion = -1
         MicState.lastError = reason
         MicState.changed()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -260,6 +265,7 @@ class MicService : Service() {
                 rx = thread(name = "ChudMicRx") {
                     val b = ByteArray(2048)
                     val p = DatagramPacket(b, b.size)
+                    var lastListReq = 0L
                     while (!stopping) {
                         try {
                             p.length = b.size
@@ -280,6 +286,27 @@ class MicService : Service() {
                                     MicState.pcMuted = m
                                     MicState.changed()
                                 }
+                                // PC pings carry the soundboard list version.
+                                if (p.length >= 6) {
+                                    val version = (b[4].toInt() and 0xFF) or ((b[5].toInt() and 0xFF) shl 8)
+                                    val now = SystemClock.elapsedRealtime()
+                                    if (version != MicState.soundsVersion && now - lastListReq > 1000) {
+                                        lastListReq = now
+                                        val req = Proto.packet(Proto.T_LIST_REQ)
+                                        try { sock.send(DatagramPacket(req, req.size, addr, port)) } catch (_: Exception) {}
+                                    }
+                                }
+                            }
+                            Proto.T_LIST -> if (p.length >= 5) {
+                                val version = (b[3].toInt() and 0xFF) or ((b[4].toInt() and 0xFF) shl 8)
+                                val text = String(b, 5, p.length - 5, Charsets.UTF_8)
+                                MicState.sounds = text.lines().mapNotNull { line ->
+                                    val tab = line.indexOf('\t')
+                                    val id = if (tab > 0) line.substring(0, tab).toIntOrNull() else null
+                                    if (id == null) null else id to line.substring(tab + 1)
+                                }
+                                MicState.soundsVersion = version
+                                MicState.changed()
                             }
                             Proto.T_BYE -> {
                                 reason = "PC disconnected"
@@ -337,6 +364,15 @@ class MicService : Service() {
                             sock.send(DatagramPacket(out, 8 + n * 2, addr, port))
                             seq++
                         }
+                    }
+                    // Soundboard taps from the screen.
+                    while (true) {
+                        val id = MicState.soundRequests.poll() ?: break
+                        val msg = if (id < 0) Proto.packet(Proto.T_SOUND_STOP)
+                        else Proto.packet(Proto.T_SOUND, byteArrayOf(
+                            (id and 0xFF).toByte(), ((id shr 8) and 0xFF).toByte(),
+                            ((id shr 16) and 0xFF).toByte(), ((id shr 24) and 0xFF).toByte()))
+                        sock.send(DatagramPacket(msg, msg.size, addr, port))
                     }
                     if (now - lastPing >= 500) {
                         lastPing = now

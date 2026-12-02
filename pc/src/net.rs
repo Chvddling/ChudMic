@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::audio::AudioShared;
 use crate::pitch::PitchShifter;
 use crate::proto::*;
+use crate::soundboard::Board;
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_millis(500);
@@ -83,7 +84,7 @@ pub fn local_ipv4() -> Option<Ipv4Addr> {
 }
 
 impl Net {
-    pub fn start(audio: Arc<AudioShared>, monitor: Arc<AudioShared>) -> Net {
+    pub fn start(audio: Arc<AudioShared>, monitor: Arc<AudioShared>, board: Arc<Board>) -> Net {
         let state = Arc::new(Mutex::new(NetState::default()));
         let pc_name = pc_name();
         let mut errors = Vec::new();
@@ -94,7 +95,7 @@ impl Net {
                 let name = pc_name.clone();
                 thread::Builder::new()
                     .name("session".into())
-                    .spawn(move || session_loop(sock, st, [audio, monitor], name))
+                    .spawn(move || session_loop(sock, st, [audio, monitor], board, name))
                     .expect("spawn session thread");
             }
             Err(e) => errors.push(format!(
@@ -151,6 +152,7 @@ fn session_loop(
     sock: UdpSocket,
     state: Arc<Mutex<NetState>>,
     sinks: [Arc<AudioShared>; 2], // [virtual mic, "hear myself" monitor]
+    board: Arc<Board>,
     pc_name: String,
 ) {
     let audio = &sinks[0];
@@ -193,7 +195,8 @@ fn session_loop(
                 last_ping = now;
                 if let Some(s) = &st.session {
                     let flags = st.pc_muted as u8;
-                    let _ = sock.send_to(&packet(T_PING, &[flags]), s.addr);
+                    let v = board.version().to_le_bytes();
+                    let _ = sock.send_to(&packet(T_PING, &[flags, v[0], v[1]]), s.addr);
                 }
             }
         }
@@ -233,6 +236,7 @@ fn session_loop(
                     clear_all();
                     shifter.reset();
                     let _ = sock.send_to(&welcome, from);
+                    let _ = sock.send_to(&packet(T_LIST, &board.wire_list()), from);
                 } else {
                     let _ = sock.send_to(&packet(T_BUSY, &[]), from);
                 }
@@ -280,6 +284,17 @@ fn session_loop(
             T_BYE if ours => {
                 st.session = None;
                 clear_all();
+            }
+            T_LIST_REQ if ours => {
+                let _ = sock.send_to(&packet(T_LIST, &board.wire_list()), from);
+            }
+            T_SOUND if ours && n >= 7 => {
+                drop(st);
+                board.play(u32::from_le_bytes([buf[3], buf[4], buf[5], buf[6]]));
+            }
+            T_SOUND_STOP if ours => {
+                drop(st);
+                board.stop();
             }
             _ => {}
         }

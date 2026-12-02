@@ -13,6 +13,7 @@ import android.os.Looper
 import android.text.InputType
 import android.view.View
 import android.widget.Button
+import android.widget.GridLayout
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -33,6 +34,10 @@ class MainActivity : Activity() {
     private lateinit var levelBar: ProgressBar
     private lateinit var emptyText: TextView
     private lateinit var pcList: LinearLayout
+    private lateinit var soundSection: LinearLayout
+    private lateinit var soundGrid: GridLayout
+    private lateinit var soundEmpty: TextView
+    private var shownSounds: List<Pair<Int, String>>? = null
     private lateinit var discovery: Discovery
 
     private val prefs by lazy { getSharedPreferences("chudmic", MODE_PRIVATE) }
@@ -63,6 +68,10 @@ class MainActivity : Activity() {
         levelBar = findViewById(R.id.levelBar)
         emptyText = findViewById(R.id.emptyText)
         pcList = findViewById(R.id.pcList)
+        soundSection = findViewById(R.id.soundSection)
+        soundGrid = findViewById(R.id.soundGrid)
+        soundEmpty = findViewById(R.id.soundEmpty)
+        findViewById<Button>(R.id.stopSoundsBtn).setOnClickListener { MicState.stopSounds() }
 
         MicState.volume = prefs.getInt("volume", 100)
         volumeBar.progress = MicState.volume
@@ -238,6 +247,31 @@ class MainActivity : Activity() {
         muteBtn.backgroundTintList =
             ColorStateList.valueOf(getColor(if (MicState.muted) R.color.red else R.color.button))
         refreshPcList()
+        refreshSounds(connected)
+    }
+
+    /** Soundboard grid: one button per sound on the PC; tap plays it on the PC. */
+    private fun refreshSounds(connected: Boolean) {
+        soundSection.visibility = if (connected) View.VISIBLE else View.GONE
+        val sounds = MicState.sounds
+        if (sounds === shownSounds) return
+        shownSounds = sounds
+        soundEmpty.visibility = if (sounds.isEmpty()) View.VISIBLE else View.GONE
+        soundGrid.removeAllViews()
+        for ((id, name) in sounds) {
+            val b = Button(this).apply {
+                text = name
+                setAllCaps(false)
+                maxLines = 2
+                minHeight = (56 * resources.displayMetrics.density).toInt()
+                setOnClickListener { MicState.playSound(id) }
+            }
+            val lp = GridLayout.LayoutParams(
+                GridLayout.spec(GridLayout.UNDEFINED, 1f),
+                GridLayout.spec(GridLayout.UNDEFINED, 1f),
+            ).apply { width = 0 }
+            soundGrid.addView(b, lp)
+        }
     }
 
     private fun refreshPcList() {

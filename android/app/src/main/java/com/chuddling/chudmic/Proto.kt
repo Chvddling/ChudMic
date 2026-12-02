@@ -21,6 +21,10 @@ object Proto {
     const val T_AUDIO: Byte = 0x41   // 'A'
     const val T_PING: Byte = 0x50    // 'P'
     const val T_BYE: Byte = 0x58     // 'X'
+    const val T_LIST_REQ: Byte = 0x52   // 'R'  ask the PC for the soundboard list
+    const val T_LIST: Byte = 0x4C       // 'L'  soundboard list: [version u16][id\tname\n...]
+    const val T_SOUND: Byte = 0x53      // 'S'  play sound [id u32]
+    const val T_SOUND_STOP: Byte = 0x54 // 'T'  stop sounds
 
     fun packet(type: Byte, payload: ByteArray = ByteArray(0)): ByteArray {
         val out = ByteArray(3 + payload.size)
@@ -57,6 +61,15 @@ object MicState {
     @Volatile var level = 0f   // 0..1, last mic peak
     @Volatile var pcMuted = false
     @Volatile var lastError: String? = null
+
+    /** Soundboard on the PC: (id, name). Empty when not connected. */
+    @Volatile var sounds: List<Pair<Int, String>> = emptyList()
+    @Volatile var soundsVersion = -1
+    /** Sound ids to play, sent by the mic service; -1 = stop all. */
+    val soundRequests = java.util.concurrent.ConcurrentLinkedQueue<Int>()
+
+    fun playSound(id: Int) { soundRequests.add(id) }
+    fun stopSounds() { soundRequests.add(-1) }
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val main = Handler(Looper.getMainLooper())

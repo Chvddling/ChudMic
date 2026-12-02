@@ -5,6 +5,7 @@ mod audio;
 mod net;
 mod pitch;
 mod proto;
+mod soundboard;
 mod vcable;
 
 use std::net::Ipv4Addr;
@@ -17,6 +18,7 @@ use egui::{Color32, RichText};
 
 use audio::AudioShared;
 use net::Net;
+use soundboard::Board;
 
 const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
 const RED: Color32 = Color32::from_rgb(200, 60, 60);
@@ -48,6 +50,8 @@ struct Settings {
     volume: f32,
     pitch: f32,
     hear_myself: bool,
+    hear_sounds: bool,
+    sfx_volume: f32,
 }
 
 fn settings_path() -> PathBuf {
@@ -63,6 +67,8 @@ fn load_settings() -> Settings {
         volume: 100.0,
         pitch: 0.0,
         hear_myself: false,
+        hear_sounds: true,
+        sfx_volume: 100.0,
     };
     if let Ok(text) = std::fs::read_to_string(settings_path()) {
         for line in text.lines() {
@@ -76,6 +82,10 @@ fn load_settings() -> Settings {
                             / 2.0
                     }
                     "hear_myself" => s.hear_myself = v.trim() == "1",
+                    "hear_sounds" => s.hear_sounds = v.trim() == "1",
+                    "sfx_volume" => {
+                        s.sfx_volume = v.trim().parse().unwrap_or(100.0f32).clamp(0.0, 200.0)
+                    }
                     _ => {}
                 }
             }
@@ -90,10 +100,12 @@ fn save_settings(s: &Settings) {
         let _ = std::fs::create_dir_all(dir);
     }
     let text = format!(
-        "volume={}\npitch={}\nhear_myself={}\n",
+        "volume={}\npitch={}\nhear_myself={}\nhear_sounds={}\nsfx_volume={}\n",
         s.volume.round(),
         s.pitch,
-        s.hear_myself as u8
+        s.hear_myself as u8,
+        s.hear_sounds as u8,
+        s.sfx_volume.round()
     );
     let _ = std::fs::write(path, text);
 }
@@ -134,6 +146,11 @@ struct App {
     device_checked: Instant,
     setup: Option<SetupJob>,
     setup_msg: Option<Result<String, String>>,
+    board: Arc<Board>,
+    /// Errors from the background "add sounds" job: None while running.
+    adding: Option<Arc<Mutex<Option<Vec<String>>>>>,
+    add_errors: Vec<String>,
+    renaming: Option<(u32, String)>,
     settings: Settings,
     save_at: Option<Instant>,
     muted: bool,
@@ -149,7 +166,8 @@ impl App {
         let audio = AudioShared::new(settings.volume / 100.0);
         let monitor = AudioShared::new(settings.volume / 100.0);
         monitor.lock().enabled = false;
-        let net = Net::start(audio.clone(), monitor.clone());
+        let board = Board::load([audio.clone(), monitor.clone()], settings.hear_sounds);
+        let net = Net::start(audio.clone(), monitor.clone(), board.clone());
         let mut app = App {
             audio,
             monitor,
@@ -162,6 +180,10 @@ impl App {
             device_checked: Instant::now(),
             setup: None,
             setup_msg: None,
+            board,
+            adding: None,
+            add_errors: Vec::new(),
+            renaming: None,
             settings,
             save_at: None,
             muted: false,
@@ -171,8 +193,7 @@ impl App {
             qr: None,
         };
         app.check_devices();
-        let hear = app.settings.hear_myself;
-        app.set_monitor(hear);
+        app.update_monitor();
         app
     }
 
@@ -189,18 +210,52 @@ impl App {
         }
     }
 
-    /// Turn "Hear myself" on or off.
-    fn set_monitor(&mut self, on: bool) {
-        self.monitor_stream = None;
+    /// Open or close the speakers stream: it is needed for "Hear myself"
+    /// (your voice) and/or "Hear sounds" (the soundboard).
+    fn update_monitor(&mut self) {
+        let need = self.settings.hear_myself || self.settings.hear_sounds;
         self.monitor_err = None;
         self.monitor.clear();
-        if on {
+        if !need {
+            self.monitor_stream = None;
+        } else if self.monitor_stream.is_none() {
             match audio::start_monitor_output(self.monitor.clone()) {
                 Ok((stream, _)) => self.monitor_stream = Some(stream),
                 Err(e) => self.monitor_err = Some(e),
             }
         }
-        self.monitor.lock().enabled = on && self.monitor_stream.is_some();
+        self.monitor.lock().enabled = self.settings.hear_myself && self.monitor_stream.is_some();
+        self.board.hear.store(
+            self.settings.hear_sounds,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if !self.settings.hear_sounds {
+            self.monitor.stop_sfx();
+        }
+    }
+
+    /// Ask for audio files and add them to the soundboard in the background.
+    fn add_sounds(&mut self) {
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("Add sounds to the ChudMic soundboard")
+            .add_filter(
+                "Audio",
+                &["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"],
+            )
+            .add_filter("All files", &["*"])
+            .pick_files()
+        else {
+            return;
+        };
+        let job = Arc::new(Mutex::new(None));
+        let out = job.clone();
+        let board = self.board.clone();
+        std::thread::spawn(move || {
+            let errors: Vec<String> = files.iter().filter_map(|f| board.add(f).err()).collect();
+            *out.lock().unwrap() = Some(errors);
+        });
+        self.adding = Some(job);
+        self.add_errors.clear();
     }
 
     /// Run the virtual-mic setup (or rename only) in the background.
@@ -276,6 +331,14 @@ impl eframe::App for App {
             let mut m = self.monitor.lock();
             m.volume = self.settings.volume / 100.0;
             m.muted = self.muted;
+            m.sfx_volume = self.settings.sfx_volume / 100.0;
+        }
+        self.audio.lock().sfx_volume = self.settings.sfx_volume / 100.0;
+        // Finished adding sounds?
+        let added = self.adding.as_ref().and_then(|j| j.lock().unwrap().take());
+        if let Some(errors) = added {
+            self.adding = None;
+            self.add_errors = errors;
         }
         // Finished setup?
         let finished = self.setup.as_ref().and_then(|j| j.lock().unwrap().take());
@@ -451,7 +514,7 @@ impl eframe::App for App {
                     .changed()
                 {
                     self.settings.hear_myself = hear;
-                    self.set_monitor(hear);
+                    self.update_monitor();
                     save_settings(&self.settings);
                 }
                 if let Some(e) = &self.monitor_err {
@@ -483,7 +546,114 @@ impl eframe::App for App {
                         }
                     }
                 }
+
+                // ----- soundboard -----
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Soundboard").strong().size(16.0));
+                    if ui
+                        .add_enabled(
+                            self.adding.is_none(),
+                            egui::Button::new(RichText::new(" + ").size(16.0)),
+                        )
+                        .on_hover_text("Add audio files")
+                        .clicked()
+                    {
+                        self.add_sounds();
+                    }
+                    if ui
+                        .add_enabled(self.board.playing(), egui::Button::new("Stop"))
+                        .clicked()
+                    {
+                        self.board.stop();
+                    }
+                    if self.adding.is_some() {
+                        ui.spinner();
+                        ui.weak("Adding...");
+                    }
+                });
+                for e in &self.add_errors {
+                    ui.colored_label(RED, format!("Couldn't add {e}"));
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Sound volume");
+                    let r = ui.add(
+                        egui::Slider::new(&mut self.settings.sfx_volume, 0.0..=200.0)
+                            .suffix("%")
+                            .integer(),
+                    );
+                    if r.changed() {
+                        self.save_at = Some(Instant::now() + Duration::from_millis(600));
+                    }
+                });
+                let mut hear_sounds = self.settings.hear_sounds;
+                if ui
+                    .checkbox(&mut hear_sounds, "Hear sounds on my speakers")
+                    .changed()
+                {
+                    self.settings.hear_sounds = hear_sounds;
+                    self.update_monitor();
+                    save_settings(&self.settings);
+                }
+                let sounds = self.board.list();
+                if sounds.is_empty() {
+                    ui.weak("No sounds yet. Click + to add MP3, WAV, OGG or FLAC files.");
+                } else {
+                    ui.weak("Click to play, right-click to rename or remove.");
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (id, name) in &sounds {
+                        let label = if name.chars().count() > 18 {
+                            format!("{}...", name.chars().take(16).collect::<String>())
+                        } else {
+                            name.clone()
+                        };
+                        let r = ui
+                            .add_sized([104.0, 44.0], egui::Button::new(label))
+                            .on_hover_text(name);
+                        if r.clicked() {
+                            self.board.play(*id);
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Rename").clicked() {
+                                self.renaming = Some((*id, name.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Remove").clicked() {
+                                self.board.remove(*id);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                });
             });
         });
+
+        // Rename dialog
+        if let Some((id, mut name)) = self.renaming.take() {
+            let mut keep = true;
+            egui::Window::new("Rename sound")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    let r = ui.text_edit_singleline(&mut name);
+                    r.request_focus();
+                    ui.horizontal(|ui| {
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.button("OK").clicked() || enter {
+                            self.board.rename(id, &name);
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if keep {
+                self.renaming = Some((id, name));
+            }
+        }
     }
 }
